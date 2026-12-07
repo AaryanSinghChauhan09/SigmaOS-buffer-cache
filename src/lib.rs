@@ -336,6 +336,8 @@ mod tests {
 
     #[test]
     fn live_meminfo_loads() {
+        // Serialize with tests that point SIGMAOS_PROC_ROOT at a fixture.
+        let _g = ENV_LOCK.lock().unwrap();
         // on any Linux host /proc/meminfo exists
         if Path::new("/proc/meminfo").exists() {
             let mi = MemInfo::load().unwrap();
