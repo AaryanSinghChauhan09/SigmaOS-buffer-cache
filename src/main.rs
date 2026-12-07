@@ -1,164 +1,127 @@
-//! SigmaOS-buffer-cache — CLI over the persistent cache store.
+//! SigmaOS-buffer-cache — kernel page-cache/buffer accounting CLI.
 //!
 //! Commands:
-//!   cache add <id> <name> [kind] [detail]
-//!   cache list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   status                     meminfo + vmstat + cgroup summary
+//!   caches                     Buffers/Cached/SReclaimable breakdown
+//!   io                        pgpgin/pgpgout, pswpin/pswpout
+//!   cgroup [dir]               cgroup v2 memory.current + memory.stat
+//!   drop <1|2|3|dentries|pagecache|all>   write drop_caches (root)
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_BUFFER_CACHE_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/buffer-cache.db`.
+//! Env: SIGMAOS_PROC_ROOT prefixes /proc paths (tests).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use buffer_cache::{BufferCache, Cache, Event};
+use buffer_cache::{self, CgroupMem, DropLevel, MemInfo};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-buffer-cache: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-buffer-cache [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 cache add <id> <name> [kind] [detail]\n\
-         \x20 cache list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-buffer-cache <status|caches|io|cgroup|drop> ...");
+    ExitCode::from(2)
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_BUFFER_CACHE_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/buffer-cache.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/buffer-cache.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("buffer-cache.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
+fn mib(kb: u64) -> String {
+    format!("{:.1} MiB", kb as f64 / 1024.0)
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn gib(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match BufferCache::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "cache" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_cache(Cache {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match cmd.as_str() {
+        "status" => match MemInfo::load() {
+            Ok(mi) => {
+                println!("MemTotal:      {}", mib(mi.total_kb()));
+                println!("MemAvailable:  {}", mib(mi.available_kb()));
+                println!("Buffers:       {}", mib(mi.buffers_kb()));
+                println!("Cached:        {}", mib(mi.cached_kb()));
+                println!("SReclaimable:  {}", mib(mi.sreclaimable_kb()));
+                println!("SwapTotal:     {}", mib(mi.swap_total_kb()));
+                println!("SwapUsed:      {}", mib(mi.swap_used_kb()));
+                println!("cache total:   {}", mib(mi.cache_total_kb()));
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.caches() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(format!("cannot read meminfo: {e}")),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+        "caches" => match MemInfo::load() {
+            Ok(mi) => {
+                println!("buffers:        {} kB", mi.buffers_kb());
+                println!("page cache:     {} kB", mi.cached_kb());
+                println!("slab reclaim:   {} kB", mi.sreclaimable_kb());
+                println!(
+                    "swap cache:     {} kB",
+                    mi.fields.get("SwapCached").copied().unwrap_or(0)
+                );
+                println!("total cache:    {} kB", mi.cache_total_kb());
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(format!("cannot read meminfo: {e}")),
         },
-        "stats" => {
-            println!("caches: {}", store.cache_count());
-            println!("events: {}", store.event_count());
+        "io" => match MemInfo::load() {
+            Ok(mi) => {
+                let (pgin, pgout) = mi.pgpg();
+                let (pswpin, pswpout) = mi.pswp();
+                println!(
+                    "pgpgin:   {pgin} pages ({:.2} GiB)",
+                    pgin as f64 * 4096.0 / (1024.0 * 1024.0 * 1024.0)
+                );
+                println!(
+                    "pgpgout:  {pgout} pages ({:.2} GiB)",
+                    pgout as f64 * 4096.0 / (1024.0 * 1024.0 * 1024.0)
+                );
+                println!("pswpin:   {pswpin} pages");
+                println!("pswpout:  {pswpout} pages");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(format!("cannot read vmstat: {e}")),
+        },
+        "cgroup" => {
+            let dir = args
+                .get(1)
+                .map(PathBuf::from)
+                .or_else(|| buffer_cache::self_cgroup().ok())
+                .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+            match (CgroupMem::current_bytes(&dir), CgroupMem::load(&dir)) {
+                (Ok(cur), Ok(cg)) => {
+                    println!("cgroup: {}", dir.display());
+                    println!("memory.current: {} ({})", cur, gib(cur));
+                    println!("anon:           {}", gib(cg.anon_bytes()));
+                    println!("file:           {}", gib(cg.file_bytes()));
+                    println!("kernel:         {}", gib(cg.kernel_bytes()));
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) | (_, Err(e)) => fail(format!("cgroup read failed: {e}")),
+            }
+        }
+        "drop" => {
+            let Some(level_s) = args.get(1) else {
+                return usage();
+            };
+            let Some(level) = DropLevel::parse(level_s) else {
+                return fail(format!(
+                    "bad level '{level_s}' (want 1|2|3|dentries|pagecache|all)"
+                ));
+            };
+            if !buffer_cache::drop_caches_exists() {
+                return fail("drop_caches not present");
+            }
+            match buffer_cache::drop_caches(level) {
+                Ok(()) => {
+                    println!("drop_caches <- {}", level.value());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(format!("drop_caches failed (needs root): {e}")),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

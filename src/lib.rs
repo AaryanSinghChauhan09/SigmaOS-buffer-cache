@@ -1,240 +1,345 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-buffer-cache: buffer cache component model.
+//! SigmaOS-buffer-cache: real kernel page-cache/buffer accounting.
 //!
-//! Real implementation: caches, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Reads `/proc/meminfo` (Buffers, Cached, SReclaimable, Swap*),
+//! `/proc/vmstat` (pgpgin/pgpgout, pswpin/pswpout), cgroup v2
+//! `memory.stat` (anon/file/kernel), and can write
+//! `/proc/sys/vm/drop_caches` (1=dentries+inodes, 2=pagecache,
+//! 3=both — needs root, like `sync; echo 3 > drop_caches`).
+//!
+//! Env override: `SIGMAOS_PROC_ROOT` prefixes proc paths (tests).
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cache {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+fn proc_root() -> PathBuf {
+    std::env::var("SIGMAOS_PROC_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/proc"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+fn meminfo_path() -> PathBuf {
+    proc_root().join("meminfo")
 }
 
-#[derive(Debug)]
-pub enum BufferCacheError {
-    EmptyCacheName,
-    DuplicateCache(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+fn vmstat_path() -> PathBuf {
+    proc_root().join("vmstat")
 }
 
-impl fmt::Display for BufferCacheError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyCacheName => write!(f, "cache name must not be empty"),
-            Self::DuplicateCache(id) => write!(f, "duplicate cache {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
+fn drop_caches_path() -> PathBuf {
+    proc_root().join("sys/vm/drop_caches")
 }
 
-impl std::error::Error for BufferCacheError {}
-
-pub struct BufferCache {
-    pub name: String,
-    caches: BTreeMap<String, Cache>,
-    events: BTreeMap<String, Event>,
-}
-
-impl BufferCache {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            caches: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_cache(&mut self, item: Cache) -> Result<(), BufferCacheError> {
-        if item.name.trim().is_empty() {
-            return Err(BufferCacheError::EmptyCacheName);
-        }
-        let id = item.id.clone();
-        if self.caches.contains_key(&id) {
-            return Err(BufferCacheError::DuplicateCache(id.clone()));
-        }
-        self.caches.insert(id, item);
-        Ok(())
-    }
-
-    pub fn cache_count(&self) -> usize {
-        self.caches.len()
-    }
-
-    pub fn get_cache(&self, id: &str) -> Option<&Cache> {
-        self.caches.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), BufferCacheError> {
-        if event.subject.trim().is_empty() {
-            return Err(BufferCacheError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn caches(&self) -> impl Iterator<Item = &Cache> {
-        self.caches.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.caches.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, BufferCacheError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(BufferCacheError::Io(e)),
+/// Parse `Key:  value kB` lines from meminfo → kB map.
+pub fn parse_meminfo(text: &str) -> std::collections::BTreeMap<String, u64> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || BufferCacheError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_cache(Cache {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        let val: u64 = v
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        map.insert(k.trim().to_string(), val);
+    }
+    map
+}
+
+/// Parse `key value` lines from vmstat.
+pub fn parse_vmstat(text: &str) -> std::collections::BTreeMap<String, u64> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(k), Some(v)) = (it.next(), it.next()) {
+            if let Ok(n) = v.parse() {
+                map.insert(k.to_string(), n);
             }
         }
-        Ok(store)
     }
+    map
+}
+
+/// Full memory snapshot (kB unless noted).
+#[derive(Debug, Clone, Default)]
+pub struct MemInfo {
+    /// Raw meminfo map (kB).
+    pub fields: std::collections::BTreeMap<String, u64>,
+    /// Raw vmstat map.
+    pub vmstat: std::collections::BTreeMap<String, u64>,
+}
+
+impl MemInfo {
+    /// Load from live /proc (or SIGMAOS_PROC_ROOT).
+    pub fn load() -> io::Result<Self> {
+        Ok(Self {
+            fields: parse_meminfo(&fs::read_to_string(meminfo_path())?),
+            vmstat: parse_vmstat(&fs::read_to_string(vmstat_path())?),
+        })
+    }
+
+    fn kb(&self, key: &str) -> u64 {
+        self.fields.get(key).copied().unwrap_or(0)
+    }
+
+    /// Total RAM kB.
+    pub fn total_kb(&self) -> u64 {
+        self.kb("MemTotal")
+    }
+
+    /// Available kB (MemAvailable preferred, else MemFree+Buffers+Cached).
+    pub fn available_kb(&self) -> u64 {
+        let avail = self.kb("MemAvailable");
+        if avail > 0 {
+            avail
+        } else {
+            self.kb("MemFree") + self.kb("Buffers") + self.kb("Cached")
+        }
+    }
+
+    /// Buffers kB.
+    pub fn buffers_kb(&self) -> u64 {
+        self.kb("Buffers")
+    }
+
+    /// Page cache kB (Cached minus SwapCached).
+    pub fn cached_kb(&self) -> u64 {
+        self.kb("Cached").saturating_sub(self.kb("SwapCached"))
+    }
+
+    /// SReclaimable kB (slab reclaimable — kernel cache).
+    pub fn sreclaimable_kb(&self) -> u64 {
+        self.kb("SReclaimable")
+    }
+
+    /// Swap total/used kB.
+    pub fn swap_total_kb(&self) -> u64 {
+        self.kb("SwapTotal")
+    }
+
+    /// Swap used kB.
+    pub fn swap_used_kb(&self) -> u64 {
+        self.kb("SwapTotal").saturating_sub(self.kb("SwapFree"))
+    }
+
+    /// Pages swapped in/out (vmstat pswpin/pswpout).
+    pub fn pswp(&self) -> (u64, u64) {
+        (
+            self.vmstat.get("pswpin").copied().unwrap_or(0),
+            self.vmstat.get("pswpout").copied().unwrap_or(0),
+        )
+    }
+
+    /// Pages read from/written to disk (pgpgin/pgpgout).
+    pub fn pgpg(&self) -> (u64, u64) {
+        (
+            self.vmstat.get("pgpgin").copied().unwrap_or(0),
+            self.vmstat.get("pgpgout").copied().unwrap_or(0),
+        )
+    }
+
+    /// Cache-ish total: Buffers + Cached + SReclaimable (kB).
+    pub fn cache_total_kb(&self) -> u64 {
+        self.buffers_kb() + self.cached_kb() + self.sreclaimable_kb()
+    }
+}
+
+/// DropCaches level (kernel semantics):
+/// 1 = dentries+inodes, 2 = pagecache, 3 = both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropLevel {
+    /// Dentries and inodes.
+    Dentries,
+    /// Page cache.
+    PageCache,
+    /// Both.
+    All,
+}
+
+impl DropLevel {
+    /// Parse level number or name.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "1" | "dentries" | "inode" => Some(Self::Dentries),
+            "2" | "pagecache" | "page-cache" | "pages" => Some(Self::PageCache),
+            "3" | "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// Kernel value.
+    pub fn value(self) -> u8 {
+        match self {
+            Self::Dentries => 1,
+            Self::PageCache => 2,
+            Self::All => 3,
+        }
+    }
+}
+
+/// Write level to drop_caches (requires root / CAP_SYS_ADMIN).
+pub fn drop_caches(level: DropLevel) -> io::Result<()> {
+    fs::write(drop_caches_path(), level.value().to_string())
+}
+
+/// Whether drop_caches is writable (root check happens on write anyway).
+pub fn drop_caches_exists() -> bool {
+    drop_caches_path().exists()
+}
+
+/// cgroup v2 memory.stat for a cgroup path (default "." = self).
+#[derive(Debug, Clone, Default)]
+pub struct CgroupMem {
+    /// Raw key→bytes map.
+    pub stats: std::collections::BTreeMap<String, u64>,
+}
+
+impl CgroupMem {
+    /// Load `memory.stat` from `dir` (a cgroup dir containing memory.stat
+    /// or memory.current). Tries v2 then v1 names.
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(dir.join("memory.stat"))
+            .or_else(|_| fs::read_to_string(dir.join("memory.stat.local")))?;
+        let mut stats = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let mut it = line.split_whitespace();
+            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                if let Ok(n) = v.parse() {
+                    stats.insert(k.to_string(), n);
+                }
+            }
+        }
+        Ok(Self { stats })
+    }
+
+    /// Current memory usage bytes (memory.current preferred).
+    pub fn current_bytes(dir: &Path) -> io::Result<u64> {
+        fs::read_to_string(dir.join("memory.current"))
+            .or_else(|_| fs::read_to_string(dir.join("memory.usage_in_bytes")))?
+            .trim()
+            .parse()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// anon/file/kernel bytes (v2 names; 0 when absent).
+    pub fn anon_bytes(&self) -> u64 {
+        self.stats.get("anon").copied().unwrap_or(0)
+    }
+
+    /// file cache bytes.
+    pub fn file_bytes(&self) -> u64 {
+        self.stats.get("file").copied().unwrap_or(0)
+    }
+
+    /// kernel memory bytes.
+    pub fn kernel_bytes(&self) -> u64 {
+        self.stats.get("kernel").copied().unwrap_or(0)
+    }
+}
+
+/// Current cgroup v2 root (self cgroup path via /proc/self/cgroup).
+pub fn self_cgroup() -> io::Result<PathBuf> {
+    let text = fs::read_to_string(proc_root().join("self/cgroup"))?;
+    for line in text.lines() {
+        // v2: "0::/path"
+        if let Some(rest) = line.strip_prefix("0::") {
+            return Ok(PathBuf::from("/sys/fs/cgroup").join(rest.trim_start_matches('/')));
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no cgroup v2 entry",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_cache(id: &str, name: &str) -> Cache {
-        Cache {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn meminfo_parse() {
+        let text = "MemTotal:       16384000 kB\nMemFree:         1000000 kB\nBuffers:         500000 kB\nCached:          4000000 kB\nSwapCached:       100000 kB\nSReclaimable:    300000 kB\nSwapTotal:       2000000 kB\nSwapFree:        1500000 kB\n";
+        let m = parse_meminfo(text);
+        assert_eq!(m["MemTotal"], 16384000);
+        assert_eq!(m["SwapCached"], 100000);
+    }
+
+    #[test]
+    fn vmstat_parse() {
+        let m = parse_vmstat("pgpgin 12345\npswpout 678\npgpgout 999\n");
+        assert_eq!(m["pgpgin"], 12345);
+        assert_eq!(m["pswpout"], 678);
+    }
+
+    #[test]
+    fn meminfo_accessors() {
+        let mut mi = MemInfo::default();
+        mi.fields.insert("MemTotal".into(), 16000);
+        mi.fields.insert("MemAvailable".into(), 8000);
+        mi.fields.insert("Buffers".into(), 500);
+        mi.fields.insert("Cached".into(), 4000);
+        mi.fields.insert("SwapCached".into(), 500);
+        mi.fields.insert("SReclaimable".into(), 300);
+        mi.fields.insert("SwapTotal".into(), 2000);
+        mi.fields.insert("SwapFree".into(), 500);
+        assert_eq!(mi.available_kb(), 8000);
+        assert_eq!(mi.cached_kb(), 3500); // Cached - SwapCached
+        assert_eq!(mi.swap_used_kb(), 1500);
+        assert_eq!(mi.cache_total_kb(), 500 + 3500 + 300);
+    }
+
+    #[test]
+    fn drop_level_parse() {
+        assert_eq!(DropLevel::parse("3"), Some(DropLevel::All));
+        assert_eq!(DropLevel::parse("pagecache"), Some(DropLevel::PageCache));
+        assert_eq!(DropLevel::parse("bogus"), None);
+        assert_eq!(DropLevel::All.value(), 3);
+    }
+
+    #[test]
+    fn cgroup_parse_fixture() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-cg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("memory.stat"),
+            "anon 100\nfile 200\nkernel 50\nkernel_stack 10\n",
+        )
+        .unwrap();
+        fs::write(dir.join("memory.current"), "12345\n").unwrap();
+        let cg = CgroupMem::load(&dir).unwrap();
+        assert_eq!(cg.anon_bytes(), 100);
+        assert_eq!(cg.file_bytes(), 200);
+        assert_eq!(CgroupMem::current_bytes(&dir).unwrap(), 12345);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_caches_write_fixture() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("sigmaos-drop-{}", std::process::id()));
+        fs::create_dir_all(root.join("sys/vm")).unwrap();
+        let f = root.join("sys/vm/drop_caches");
+        fs::write(&f, "0\n").unwrap();
+        std::env::set_var("SIGMAOS_PROC_ROOT", &root);
+        drop_caches(DropLevel::PageCache).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap().trim(), "2");
+        drop_caches(DropLevel::All).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap().trim(), "3");
+        std::env::remove_var("SIGMAOS_PROC_ROOT");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_meminfo_loads() {
+        // on any Linux host /proc/meminfo exists
+        if Path::new("/proc/meminfo").exists() {
+            let mi = MemInfo::load().unwrap();
+            assert!(mi.total_kb() > 0);
         }
-    }
-
-    #[test]
-    fn test_create() {
-        let m = BufferCache::new("BufferCache");
-        assert_eq!(m.name, "BufferCache");
-        assert_eq!(m.cache_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_cache() {
-        let mut m = BufferCache::new("BufferCache");
-        m.add_cache(sample_cache("a1", "Alpha")).unwrap();
-        assert_eq!(m.cache_count(), 1);
-        assert!(m.get_cache("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = BufferCache::new("BufferCache");
-        assert!(m.add_cache(sample_cache("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = BufferCache::new("BufferCache");
-        m.add_cache(sample_cache("x", "One")).unwrap();
-        assert!(m.add_cache(sample_cache("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = BufferCache::new("BufferCache");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
     }
 }
