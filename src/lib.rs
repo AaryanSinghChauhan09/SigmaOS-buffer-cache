@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn drop_caches_write_fixture() {
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("sigmaos-drop-{}", std::process::id()));
         fs::create_dir_all(root.join("sys/vm")).unwrap();
         let f = root.join("sys/vm/drop_caches");
@@ -337,7 +337,7 @@ mod tests {
     #[test]
     fn live_meminfo_loads() {
         // Serialize with tests that point SIGMAOS_PROC_ROOT at a fixture.
-        let _g = ENV_LOCK.lock().unwrap();
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // on any Linux host /proc/meminfo exists
         if Path::new("/proc/meminfo").exists() {
             let mi = MemInfo::load().unwrap();
