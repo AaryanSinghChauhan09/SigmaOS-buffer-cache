@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-buffer-cache — kernel page-cache/buffer accounting CLI.
 //!
 //! Commands:
