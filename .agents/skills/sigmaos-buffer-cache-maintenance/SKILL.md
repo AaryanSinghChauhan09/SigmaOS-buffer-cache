@@ -1,6 +1,6 @@
 ---
 name: sigmaos-buffer-cache-maintenance
-description: Maintain SigmaOS-buffer-cache (system): buffer cache component
+description: "Maintain SigmaOS-buffer-cache (system): buffer cache component"
 ---
 
 # SigmaOS-buffer-cache Maintenance & Parity Skill
