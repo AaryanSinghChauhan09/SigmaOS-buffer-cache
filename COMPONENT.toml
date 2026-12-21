@@ -3,7 +3,7 @@ name = "SigmaOS-buffer-cache"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "buffer cache component"
+description = "real kernel page-cache/buffer accounting"
 upstream = []
 
 [contract]
