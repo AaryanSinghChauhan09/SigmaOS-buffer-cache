@@ -4,7 +4,7 @@ buffer cache component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-buffer-cache`
 - **Maturity:** Implemented
 - **Language:** rust
 
