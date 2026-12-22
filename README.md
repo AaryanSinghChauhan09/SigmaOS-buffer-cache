@@ -1,6 +1,6 @@
 # SigmaOS-buffer-cache
 
-- **Description:** buffer cache component
+- **Description:** real kernel page-cache/buffer accounting
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~476 non-empty LOC
 - **Tests:** `tests/` present
